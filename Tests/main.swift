@@ -120,6 +120,13 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     let laptop = NSRect(x: 0, y: 0, width: 1000, height: 500)
     check(PanelSize.fit(NSSize(width: 1200, height: 611), in: laptop) == NSSize(width: 1000, height: 500), "fit shrinks to small screen")
     check(PanelSize.fit(NSSize(width: 800, height: 400), in: laptop) == NSSize(width: 800, height: 400), "fit never grows")
+    // Tag bar layout
+    check(TagBar.fitting([50, 50, 50], in: 150) == 3, "all tags fit: no menu")
+    check(TagBar.fitting([50, 50, 50], in: 149) == 2, "overflow keeps room for the menu")
+    check(TagBar.fitting([50], in: -20) == 0, "no room: everything in the menu")
+    let userTags = ["coffee chat", "598", "下载专用", "resume & CL", "Gray", "Offer-ms"].map(TagBar.itemWidth)
+    check(TagBar.fitting(userTags, in: TagBar.room(detailWidth: 779, title: "Downloads")) == 6, "six real tags fit the default 960pt panel")
+
     // Mounts and locations
     st.select(workspace: study.id, folder: cv.id)
     check(st.allMounts.map { $0.path } == ["/tmp/cv", "/tmp/dl", "/tmp/w"], "allMounts: this workspace first, no duplicates: \(st.allMounts.map { $0.path })")

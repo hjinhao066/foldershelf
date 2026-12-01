@@ -170,11 +170,12 @@ struct IconHover: ViewModifier {
 extension View {
     func iconHover() -> some View { modifier(IconHover()) }
     /// Label on hover. `.help` never appears here because FolderTop is never the active app.
-    func hoverTip(_ text: String) -> some View { modifier(HoverTip(text: text)) }
+    func hoverTip(_ text: String, delay: TimeInterval = 0.5) -> some View { modifier(HoverTip(text: text, delay: delay)) }
 }
 
 struct HoverTip: ViewModifier {
     let text: String
+    let delay: TimeInterval
     @State private var timer: Timer?
     func body(content: Content) -> some View {
         content
@@ -182,8 +183,10 @@ struct HoverTip: ViewModifier {
             .onHover { inside in
                 timer?.invalidate()
                 timer = nil
-                if inside {
-                    timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { _ in
+                if inside && delay <= 0 {
+                    HoverTooltip.shared.show(text, near: NSEvent.mouseLocation)
+                } else if inside {
+                    timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
                         HoverTooltip.shared.show(text, near: NSEvent.mouseLocation)
                     }
                 } else {
@@ -1257,6 +1260,8 @@ struct DetailView: View {
                         .iconHover()
                         .hoverTip("新建文件夹")
                     }
+                    // The search field gives way before the folder name does.
+                    .layoutPriority(1)
                 } else {
                     Text("文件浏览器")
                         .font(.system(size: 13, weight: .bold))
@@ -1291,7 +1296,7 @@ struct DetailView: View {
 
                     TextField(searchAll ? "搜索全部目录..." : "搜索当前目录...", text: $searchText)
                         .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 80, idealWidth: 140, maxWidth: 140)
+                        .frame(minWidth: 100, idealWidth: 140, maxWidth: 140)
                         .font(.system(size: 11))
                 }
             }
@@ -1403,39 +1408,44 @@ struct DetailView: View {
     private var tagFilterBar: some View {
         let counts = tagCounts((searchingAll ? search.results : files).filter(matchesSearch))
         let all = counts.map { $0.tag } + (tagFilter.map { f in counts.contains { $0.tag.name == f } ? [] : [FileTag(name: f, color: FileTags.known()[f] ?? 0)] } ?? [])
-        // A narrow panel moves the dots into the menu so the folder name stays readable.
-        let room = max(0, min(7, Int((detailWidth - 430) / 22)))
-        let shown = all.enumerated().filter { $0.offset < room || $0.element.name == tagFilter }.map { $0.element }
+        let title = currentURL?.lastPathComponent ?? ""
+        let room = TagBar.room(detailWidth: detailWidth, title: title)
+        let fit = TagBar.fitting(all.map { TagBar.itemWidth($0.name) }, in: room)
+        // An active filter stays visible even when it would not fit.
+        let shown = all.enumerated().filter { $0.offset < fit || $0.element.name == tagFilter }.map { $0.element }
+        let rest = all.filter { t in !shown.contains { $0.name == t.name } }
         HStack(spacing: 0) {
+            // Dot above, name below: readable without hovering.
             ForEach(shown, id: \.name) { tag in
                 let on = tagFilter == tag.name
-                Button(action: { tagFilter = on ? nil : tag.name; HoverTooltip.shared.hide() }) {
-                    HStack(spacing: 4) {
-                        TagDot(color: tag.color, size: 10)
-                        if on {
-                            Text(tag.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                                .foregroundColor(Theme.textPrimary)
-                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
-                                .foregroundColor(Theme.textSecondary)
-                        }
+                Button(action: { tagFilter = on ? nil : tag.name }) {
+                    VStack(spacing: 3) {
+                        TagDot(color: tag.color, size: 9).frame(height: 9)
+                        Text(tag.name)
+                            .font(.system(size: TagBar.fontSize, weight: on ? .semibold : .medium))
+                            .foregroundColor(on ? Theme.textPrimary : Theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.horizontal, on ? 8 : 6)
-                    .frame(height: 28)
-                    .background(Capsule(style: .continuous).fill(on ? Color.primary.opacity(0.10) : Color.clear).frame(height: 22))
+                    .frame(width: TagBar.itemWidth(tag.name), height: 32)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(on ? Color.primary.opacity(0.14) : Color.clear))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .hoverTip("\(tag.name)  \(counts.first { $0.tag.name == tag.name }?.count ?? 0)")
+                .accessibilityAddTraits(on ? .isSelected : [])
+                .hoverTip("\(tag.name)  \(counts.first { $0.tag.name == tag.name }?.count ?? 0)", delay: 0)
             }
-            if all.count > room {
+            if !rest.isEmpty {
                 Menu {
-                    ForEach(all.dropFirst(room).map { $0 }, id: \.name) { tag in
+                    ForEach(rest, id: \.name) { tag in
                         Button(tag.name) { tagFilter = tag.name }
                     }
                 } label: { Image(systemName: "tag") }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .frame(width: 28, height: 28)
+                .frame(width: TagBar.menuWidth, height: 28)
             }
         }
         .fixedSize()
@@ -2041,6 +2051,33 @@ struct ColumnDropDelegate: DropDelegate {
         dragging = nil
         persist()
         return true
+    }
+}
+
+/// Sizing of the labelled tag buttons in the header row.
+enum TagBar {
+    static let fontSize: CGFloat = 11
+    static let menuWidth: CGFloat = 30
+    static let maxItem: CGFloat = 130
+
+    static func textWidth(_ s: String, size: CGFloat, weight: NSFont.Weight) -> CGFloat {
+        ceil((s as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).width)
+    }
+    /// Sized for the bold (selected) form so selecting never shifts the neighbours.
+    static func itemWidth(_ name: String) -> CGFloat {
+        min(maxItem, max(28, textWidth(name, size: fontSize, weight: .semibold) + 8))
+    }
+    /// What the header has left for tags: the rest is the title (up to 150 of it), icons, the
+    /// view switch and the search field at its narrowest.
+    static func room(detailWidth: CGFloat, title: String) -> CGFloat {
+        detailWidth - min(150, textWidth(title, size: 14, weight: .bold)) - 374
+    }
+    /// How many leading items fit, keeping space for the overflow menu when not all do.
+    static func fitting(_ widths: [CGFloat], in room: CGFloat) -> Int {
+        if widths.reduce(0, +) <= room { return widths.count }
+        var used = menuWidth, n = 0
+        for w in widths { used += w; if used > room { break }; n += 1 }
+        return n
     }
 }
 
