@@ -382,6 +382,7 @@ enum UndoStep {
     case moveBack([(from: URL, to: URL)])   // `from` is where the item is now
     case trash([URL])                        // created items
     case tags([(url: URL, tags: [FileTag])])
+    case run(() -> Void)                     // a change to the panel itself
 }
 
 final class FileOps: ObservableObject {
@@ -417,6 +418,10 @@ final class FileOps: ObservableObject {
     func show(_ text: String, canUndo: Bool = false) {
         noticeID += 1
         notice = Notice(id: noticeID, text: text, canUndo: canUndo)
+    }
+    /// Records a change that is not a file operation, with how to take it back.
+    func didChange(_ title: String, _ text: String, undo: @escaping () -> Void) {
+        push(title, .run(undo), notice: text)
     }
     private func fail(_ what: String, _ error: Error?) {
         NSSound.beep()
@@ -544,6 +549,7 @@ final class FileOps: ObservableObject {
                 let dest = FileOps.uniqueURL(item.to.lastPathComponent, in: item.to.deletingLastPathComponent())
                 do { try fm.moveItem(at: item.from, to: dest) } catch { lastError = error }
             }
+        case .run(let back): back()
         case .trash(let urls):
             for u in urls { do { try fm.trashItem(at: u, resultingItemURL: nil) } catch { lastError = error } }
         case .tags(let items):

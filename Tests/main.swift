@@ -38,7 +38,7 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     check(PreviewNav.move(from: 18, count: 20, delta: 4) == 19, "grid down clamps at last")
     check(PreviewNav.move(from: nil, count: 20, delta: 4) == 0, "no selection, down -> first")
     check(PreviewNav.move(from: nil, count: 20, delta: -1) == 19, "no selection, up -> last")
-    check(PreviewNav.gridColumns(width: 480) == 5, "gridColumns 480pt -> 5")
+    check(PreviewNav.gridColumns(width: 480) == 4, "gridColumns 480pt -> 4")
     check(PreviewNav.gridColumns(width: 10) == 1, "gridColumns narrow -> 1")
     check(!PreviewNav.arrowsMoveFiles(previewVisible: false, focusInSidebarList: true), "sidebar focus, no preview -> arrows left to sidebar")
     check(PreviewNav.arrowsMoveFiles(previewVisible: false, focusInSidebarList: false), "file area focus -> arrows move files")
@@ -238,6 +238,90 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     shelf.remove([dirB]); check(exists(dirB) && shelf.items == [a], "taking off the shelf leaves the file")
     shelf.add([box.appendingPathComponent("gone")]); shelf.prune()
     check(shelf.items == [a], "vanished files drop off")
+    // Dates
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = .current
+    func at(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) -> Date { cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min))! }
+    let now = at(2026, 3, 1, 0, 30)
+    check(FileText.date(at(2026, 3, 1, 0, 5), now: now, calendar: cal) == "今天 00:05", "date: today")
+    check(FileText.date(at(2026, 2, 28, 23, 59), now: now, calendar: cal) == "昨天 23:59", "date: yesterday across a month")
+    check(FileText.date(at(2026, 1, 9, 8, 7), now: now, calendar: cal) == "1月9日 08:07", "date: this year")
+    check(FileText.date(at(2025, 12, 31, 8, 7), now: now, calendar: cal) == "2025年12月31日", "date: earlier year")
+    check(FileText.date(.distantPast) == "--", "date: unknown")
+    check(FileText.date(at(2026, 1, 9, 8, 7), width: 80, now: now, calendar: cal) == "1月9日" && FileText.date(at(2026, 3, 1, 0, 5), width: 80, now: now, calendar: cal) == "今天 00:05", "date: narrow column")
+    check(FileText.kind(LocalFile(url: a), width: 5) == a.pathExtension.uppercased() && FileText.kind(LocalFile(url: a), width: 900) == LocalFile(url: a).typeDescription, "kind: narrow column")
+
+    // Footer
+    check(FileText.summary(count: 2084, selected: []) == "2,084 项", "summary: count")
+    let one = LocalFile(url: a)
+    check(FileText.summary(count: 9, selected: [one, LocalFile(url: dirB)]).hasPrefix("已选 2 项"), "summary: selection")
+    let root = URL(fileURLWithPath: "/tmp/x/Root")
+    check(Crumbs.make(root: root, rootName: "R", current: root).map { $0.name } == ["R"], "crumbs at the top")
+    check(Crumbs.make(root: root, rootName: "R", current: root.appendingPathComponent("a/b")).map { $0.url.path } == ["/tmp/x/Root", "/tmp/x/Root/a", "/tmp/x/Root/a/b"], "crumbs below")
+    check(Crumbs.make(root: root, rootName: "R", current: URL(fileURLWithPath: "/tmp/x/Rooted/a")).count == 1, "crumbs never leave the mount")
+    check(FolderSymbol.name("/h/Downloads", home: "/h") == "arrow.down.circle.fill" && FolderSymbol.name("/h/Downloads/a", home: "/h") == "folder.fill", "sidebar symbols")
+
+    // Dropping on folders
+    let f1 = box.appendingPathComponent("drop.txt"); try! Data("x".utf8).write(to: f1)
+    let into = box.appendingPathComponent("Into"); try! fm.createDirectory(at: into.appendingPathComponent("Deep"), withIntermediateDirectories: true)
+    check(FileDrop.accepted([f1, into, into.appendingPathComponent("Deep")], into: into).map { $0.lastPathComponent } == ["drop.txt"], "drop: not itself, not what is already there")
+    check(FileDrop.accepted([into], into: into.appendingPathComponent("Deep")).isEmpty, "drop: not into its own subfolder")
+    check(!FileDrop.moves, "drop from elsewhere copies")
+    FileDrop.perform([f1], into: into, move: false)
+    for _ in 0..<50 where !exists(into.appendingPathComponent("drop.txt")) { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    check(exists(f1) && exists(into.appendingPathComponent("drop.txt")), "drop copies")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1)); FileOps.shared.undo()
+    check(!exists(into.appendingPathComponent("drop.txt")), "undo drop copy")
+    FileDrop.perform([f1], into: into, move: true)
+    for _ in 0..<50 where exists(f1) { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    check(!exists(f1) && exists(into.appendingPathComponent("drop.txt")), "drop moves")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1)); FileOps.shared.undo()
+    check(exists(f1), "undo drop move")
+
+    // Removing a mount or workspace can be taken back
+    let mounts2 = AppStore(defaults: d)
+    mounts2.workspaces = [Workspace(name: "A", folders: []), Workspace(name: "B", folders: [])]
+    mounts2.selectedWorkspaceID = mounts2.workspaces[0].id
+    mounts2.addFolder(path: into.path, displayName: "Into")
+    let before = mounts2.workspaces
+    mounts2.removeFolder(mounts2.workspaces[0].folders[0])
+    check(mounts2.workspaces[0].folders.isEmpty && exists(into), "removing a mount leaves the folder")
+    FileOps.shared.undo()
+    check(mounts2.workspaces == before && mounts2.selectedFolder?.path == into.path, "undo removing a mount")
+    mounts2.removeWorkspace(before[0])
+    check(mounts2.workspaces.count == 1, "workspace removed")
+    FileOps.shared.undo()
+    check(mounts2.workspaces == before, "undo removing a workspace")
+    mounts2.renameWorkspace(mounts2.workspaces[1], to: "C")
+    check(AppStore(defaults: d).workspaces.map { $0.name } == ["A", "C"], "workspace rename is saved")
+
+    // Thumbnails
+    check(!Thumbnails.wanted(LocalFile(url: into), imagesOnly: false) && !Thumbnails.wanted(one, imagesOnly: false), "no thumbnail for folders and text")
+    check(Thumbnails.isDataless(box.appendingPathComponent("nope")) && !Thumbnails.isDataless(a), "dataless check")
+
+    // Row cache
+    let cache = VisibleRows(); var made = 0
+    let rowsIn = [one]
+    func key(_ q: String) -> VisibleRows.Key { .init(source: rowsIn, sort: FolderSort(field: .name, ascending: true), foldersOnTop: false, query: q, tag: nil) }
+    _ = cache.get(key("")) { made += 1; return rowsIn }; _ = cache.get(key("")) { made += 1; return rowsIn }
+    check(made == 1, "rows are worked out once")
+    check(cache.get(key("z")) { made += 1; return [] }.isEmpty && made == 2, "and again when the search changes")
+
+    // Panel motion
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let pw = FolderPanel(contentRect: NSRect(x: -20000, y: -20000, width: 300, height: 200), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    pw.isReleasedWhenClosed = false
+    let pv = NSView(); pv.wantsLayer = true; pw.contentView = pv
+    func spin(_ t: Double) { RunLoop.main.run(until: Date().addingTimeInterval(t)) }
+    pw.present(); check(pw.isShown, "panel shows at once")
+    spin(0.4); check(pw.alphaValue == 1, "panel ends opaque")
+    pw.orderOut(nil); check(!pw.isShown, "hidden counts at once")
+    spin(0.5); check(!pw.isVisible && !pw.isHiding && pw.alphaValue == 1 && !pw.ignoresMouseEvents, "panel gone after the animation")
+    pw.present(); spin(0.3); pw.orderOut(nil); spin(0.05); pw.present(); spin(0.6)
+    check(pw.isVisible && pw.isShown && pw.alphaValue == 1 && !pw.ignoresMouseEvents, "showing again mid-hide keeps it up")
+    pw.orderOut(nil); spin(0.4)
+    for _ in 0..<5 { pw.present(); spin(0.02); pw.orderOut(nil); spin(0.02) }
+    spin(0.5); check(!pw.isVisible, "rapid toggling ends hidden")
+
     try? fm.trashItem(at: box, resultingItemURL: nil)
     d.removePersistentDomain(forName: suite)
 
