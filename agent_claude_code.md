@@ -69,7 +69,7 @@
 - Boss screenshotted the live app: subfolders still showed "Folder"/"Python script" where the name should be. Re-diagnose and fix for real.
 
 ### Actions Taken
-- Read the mounted path from the app's own prefs: `/Users/jinhao/Library/CloudStorage/GoogleDrive-.../[01]AI/hermes_res` (a Google Drive folder).
+- Read the mounted path from the app's own prefs: `/Users/jinhao/Library/CloudStorage/GoogleDrive-<account>/[01]AI/hermes_res` (a Google Drive folder).
 - Probed it directly: `localizedName` returns correct names (temp, videos, scripts, downloads, reports, *.py). So the DATA layer was never the problem — 03_FACTS.md's "localizedName returns nil / shows 文件夹" theory is wrong.
 - Reproduced the layout offline with `ImageRenderer` at the real detail width (~478pt): the name column was being compressed to ZERO and the "种类" (Kind = "Folder") column rendered right next to the icon, which is exactly what the user saw and read as "the name is Folder".
 - Root cause: the fixed columns 种类(100) + 修改(130) + 创建(130) + 大小(70) + spacers ≈ 430pt, plus 48pt padding, consume the entire ~478pt detail pane at the default 660-wide window. The flexible name column (`.frame(maxWidth:.infinity)`, min 0) is squeezed to 0.

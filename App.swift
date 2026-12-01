@@ -108,6 +108,7 @@ struct LocalFile: Identifiable, Hashable {
     let dateCreated: Date
     let size: Int64
     let typeDescription: String
+    let tags: [FileTag]
     let ext: String
     let isDirectory: Bool
 
@@ -124,6 +125,7 @@ struct LocalFile: Identifiable, Hashable {
         self.size = Int64(resources?.fileSize ?? 0)
         self.typeDescription = resources?.localizedTypeDescription ?? "文件"
         self.isDirectory = resources?.isDirectory ?? false
+        self.tags = FileTags.read(url)
     }
 }
 
@@ -167,11 +169,49 @@ struct IconHover: ViewModifier {
 
 extension View {
     func iconHover() -> some View { modifier(IconHover()) }
+    /// Label on hover. `.help` never appears here because FolderTop is never the active app.
+    func hoverTip(_ text: String) -> some View { modifier(HoverTip(text: text)) }
+}
+
+struct HoverTip: ViewModifier {
+    let text: String
+    @State private var timer: Timer?
+    func body(content: Content) -> some View {
+        content
+            .accessibilityLabel(text)
+            .onHover { inside in
+                timer?.invalidate()
+                timer = nil
+                if inside {
+                    timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { _ in
+                        HoverTooltip.shared.show(text, near: NSEvent.mouseLocation)
+                    }
+                } else {
+                    HoverTooltip.shared.hide()
+                }
+            }
+            .onDisappear { timer?.invalidate(); HoverTooltip.shared.hide() }
+    }
 }
 
 /// True while the 添加本地文件夹 open panel is up: the panel must not auto-hide when the
 /// mouse moves onto the dialog.
 var isAddFolderDialogOpen = false
+/// Same while one of our menus is open (submenus reach past the panel's edge) or a name is
+/// being typed.
+var isMenuOpen = false
+var isPromptOpen = false
+var isPanelPinned = false
+var panelMayAutoHide: Bool { !isPanelPinned && !isAddFolderDialogOpen && !isMenuOpen && !isPromptOpen }
+
+var folderTopWindow: NSWindow? {
+    NSApp.windows.first(where: { $0.identifier?.rawValue == "FolderShelfWindow" })
+}
+func hidePanelIfMouseLeft(after delay: TimeInterval = 0.2) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+        if panelMayAutoHide && !isMouseInsideWindow() { folderTopWindow?.orderOut(nil) }
+    }
+}
 
 func isMouseInsideWindow() -> Bool {
     guard let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "FolderShelfWindow" }),
@@ -182,6 +222,7 @@ func isMouseInsideWindow() -> Bool {
 extension Notification.Name {
     /// Posted each time the panel is popped up; the storage bar refreshes on it (no polling).
     static let folderTopPanelDidShow = Notification.Name("FolderTopPanelDidShow")
+    static let folderTopPanelDidHide = Notification.Name("FolderTopPanelDidHide")
 }
 
 // MARK: - Startup-disk storage
@@ -413,6 +454,7 @@ final class FolderPanel: NSPanel {
 
     override func orderOut(_ sender: Any?) {
         super.orderOut(sender)
+        NotificationCenter.default.post(name: .folderTopPanelDidHide, object: nil)
         HoverTooltip.shared.hide()
         // The extra async pass covers a close the Quick Look panel ignores mid-hide.
         PreviewController.shared.close()
@@ -533,6 +575,41 @@ class AppStore: ObservableObject {
                 defaults.set(data, forKey: Self.folderSortsKey)
             }
         }
+    }
+
+    /// Every mounted folder once, the current workspace's first.
+    var allMounts: [FolderItem] {
+        let ordered = (selectedWorkspace?.folders ?? []) + workspaces.filter { $0.id != selectedWorkspaceID }.flatMap { $0.folders }
+        var seen = Set<String>()
+        return ordered.filter { seen.insert(folderKey($0)).inserted }
+    }
+
+    /// The mounted folder to open `url` in: the selected one if it holds it, else the closest
+    /// one in this workspace, else in any workspace.
+    func mount(containing url: URL) -> (workspace: Workspace, folder: FolderItem)? {
+        let path = url.standardizedFileURL.path
+        func holds(_ f: FolderItem) -> Bool { path == folderKey(f) || path.hasPrefix(folderKey(f) + "/") }
+        if let ws = selectedWorkspace, let f = selectedFolder, holds(f) { return (ws, f) }
+        let ordered = workspaces.filter { $0.id == selectedWorkspaceID } + workspaces.filter { $0.id != selectedWorkspaceID }
+        for ws in ordered {
+            if let f = ws.folders.filter(holds).max(by: { $0.path.count < $1.path.count }) { return (ws, f) }
+        }
+        return nil
+    }
+
+    /// "Downloads › Coffee Chat": where a search result lives.
+    func location(of url: URL) -> String {
+        let dir = url.deletingLastPathComponent().standardizedFileURL.path
+        let best = allMounts.filter { dir == folderKey($0) || dir.hasPrefix(folderKey($0) + "/") }
+            .max(by: { $0.path.count < $1.path.count })
+        guard let m = best else { return dir }
+        let rest = dir.dropFirst(folderKey(m).count).split(separator: "/").map(String.init)
+        return ([m.displayName] + rest).joined(separator: " › ")
+    }
+
+    func select(workspace: UUID, folder: UUID) {
+        if selectedWorkspaceID != workspace { selectedWorkspaceID = workspace }
+        selectedFolderID = folder
     }
 
     /// The selected mounted folder's column widths (defaults until the user drags a divider).
@@ -710,6 +787,7 @@ struct MainView: View {
                 // Pin toggle button
                 Button(action: {
                     isPinned.toggle()
+                    isPanelPinned = isPinned
                     // Pin only governs auto-hide (see .onHover below); the panel always
                     // floats so it never slips behind the active app when unpinned.
                     if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "FolderShelfWindow" }) {
@@ -764,15 +842,14 @@ struct MainView: View {
         .background(Theme.chrome)
         .onHover { isHovering in
             // Hide automatically when the mouse exits the window, unless pinned
-            if !isHovering && !isPinned && !isAddFolderDialogOpen {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    if !isMouseInsideWindow() && !isAddFolderDialogOpen {
-                        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "FolderShelfWindow" }) {
-                            window.orderOut(nil)
-                        }
-                    }
-                }
-            }
+            if !isHovering && panelMayAutoHide { hidePanelIfMouseLeft() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            isMenuOpen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            isMenuOpen = false
+            hidePanelIfMouseLeft()
         }
         .sheet(isPresented: $showAddWorkspaceSheet) {
             VStack(spacing: 16) {
@@ -922,7 +999,10 @@ struct SidebarView: View {
             .listStyle(.sidebar)
             .hideListBackground()
             
-            Spacer()
+            Spacer(minLength: 0)
+
+            ShelfView()
+                .padding(.horizontal, 10)
 
             // Add Folder Button
             Button(action: addFolderDialog) {
@@ -993,6 +1073,15 @@ struct DetailView: View {
     @State private var files: [LocalFile] = []
     @State private var currentURL: URL? = nil
     @State private var searchText = ""
+    // Search every mounted folder instead of just the open one.
+    @AppStorage("FolderTopSearchAll") private var searchAll = false
+    @StateObject private var search = GlobalSearch()
+    @ObservedObject private var ops = FileOps.shared
+    @State private var tagFilter: String? = nil
+    @State private var detailWidth: CGFloat = 800
+    @State private var prompt: NamePrompt? = nil
+    // Where to go once the sidebar selection has switched (opening a search result's place).
+    @State private var pendingURL: URL? = nil
     // Multi-selection: cmd-click toggles a row, shift-click selects a range from
     // the anchor, a plain click selects just one. Anchor is the last plain/cmd click.
     @State private var selectedFileIDs: Set<URL> = []
@@ -1075,7 +1164,7 @@ struct DetailView: View {
     var sortedFiles: [LocalFile] {
         let sort = store.currentSort
         let sortField = sort.field, sortAscending = sort.ascending
-        return files.sorted { (f1, f2) -> Bool in
+        return (searchingAll ? search.results : files).sorted { (f1, f2) -> Bool in
             // Keep folders above files only when "文件夹始终置顶" is on (Finder-like).
             // Off → a single pure sort key (e.g. strict created-date order).
             if foldersOnTop && f1.isDirectory != f2.isDirectory {
@@ -1096,15 +1185,26 @@ struct DetailView: View {
         }
     }
     
+    private var searchingAll: Bool {
+        searchAll && !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Before the tag filter (the filter dots count these).
+    private func matchesSearch(_ f: LocalFile) -> Bool {
+        searchText.isEmpty || searchingAll || f.name.localizedCaseInsensitiveContains(searchText)
+    }
+
     var filteredFiles: [LocalFile] {
-        let sorted = sortedFiles
-        if searchText.isEmpty {
-            return sorted
-        } else {
-            return sorted.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        sortedFiles.filter { f in
+            matchesSearch(f) && (tagFilter == nil || f.tags.contains { $0.name == tagFilter })
         }
     }
-    
+
+    private var emptyText: String {
+        if searchingAll && search.isSearching { return "搜索中…" }
+        return searchText.isEmpty && tagFilter == nil ? "当前文件夹为空，或无法访问" : "没有找到匹配的文件"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header control bar
@@ -1118,6 +1218,7 @@ struct DetailView: View {
                         Button(action: {
                             if !atRoot {
                                 currentURL = current.deletingLastPathComponent()
+                                tagFilter = nil
                                 refreshFiles()
                             }
                         }) {
@@ -1132,25 +1233,39 @@ struct DetailView: View {
                         
                         Text(current.lastPathComponent)
                             .font(.system(size: 14, weight: .bold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(minWidth: 44, alignment: .leading)
                         
                         Button(action: {
                             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
                         }) {
-                            Image(systemName: "arrow.right.macwindow")
+                            Image(systemName: "arrow.up.forward.app")
                                 .foregroundColor(Theme.textSecondary)
                                 .font(.system(size: 11))
                         }
                         .buttonStyle(.plain)
                         .iconHover()
-                        .help("在访达中打开当前目录")
+                        .hoverTip("在访达中打开当前目录")
+
+                        Button(action: promptNewFolder) {
+                            Image(systemName: "folder.badge.plus")
+                                .foregroundColor(Theme.textSecondary)
+                                .font(.system(size: 12))
+                        }
+                        .buttonStyle(.plain)
+                        .iconHover()
+                        .hoverTip("新建文件夹")
                     }
                 } else {
                     Text("文件浏览器")
                         .font(.system(size: 13, weight: .bold))
                 }
                 
-                Spacer()
-                
+                Spacer(minLength: 4)
+
+                if store.selectedFolder != nil { tagFilterBar }
+
                 // View Mode Toggle
                 if store.selectedFolder != nil {
                     Picker("", selection: $viewMode) {
@@ -1165,9 +1280,18 @@ struct DetailView: View {
                 
                 // Search Bar
                 if store.selectedFolder != nil {
-                    TextField("搜索当前目录...", text: $searchText)
+                    Button(action: { searchAll.toggle() }) {
+                        Image(systemName: "square.stack.3d.up" + (searchAll ? ".fill" : ""))
+                            .foregroundColor(searchAll ? .accentColor : Theme.textSecondary)
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .iconHover()
+                    .hoverTip(searchAll ? "正在搜索全部挂载目录" : "搜索全部挂载目录")
+
+                    TextField(searchAll ? "搜索全部目录..." : "搜索当前目录...", text: $searchText)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 140)
+                        .frame(minWidth: 80, idealWidth: 140, maxWidth: 140)
                         .font(.system(size: 11))
                 }
             }
@@ -1179,12 +1303,21 @@ struct DetailView: View {
             
             // Files browser area
             if let folder = store.selectedFolder {
-                if viewMode == .list {
-                    listTableView(folder: folder)
-                } else if filteredFiles.isEmpty {
-                    emptyFilesView(folder: folder)
-                } else {
-                    gridFilesView(folder: folder)
+                Group {
+                    if viewMode == .list {
+                        listTableView(folder: folder)
+                    } else if filteredFiles.isEmpty {
+                        emptyFilesView(folder: folder)
+                    } else {
+                        gridFilesView(folder: folder)
+                    }
+                }
+                // Blank area (rows bring their own menu).
+                .contextMenu {
+                    Button("新建文件夹…", action: promptNewFolder)
+                    if let last = ops.stack.last {
+                        Button("撤销“\(last.title)”") { ops.undo() }
+                    }
                 }
             } else {
                 VStack {
@@ -1202,8 +1335,45 @@ struct DetailView: View {
             }
         }
         .background(Theme.content)
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { detailWidth = geo.size.width }
+                .onChange(of: geo.size.width) { w in detailWidth = w }
+        })
+        .overlay(alignment: .bottom) { noticeBar }
+        .overlay {
+            if let p = prompt {
+                NamePromptView(prompt: p) { prompt = nil }
+                    .id(p.id)
+            }
+        }
+        .onChange(of: searchText) { _ in runGlobalSearch() }
+        .onChange(of: searchAll) { _ in runGlobalSearch() }
+        .onChange(of: ops.notice) { n in
+            // Every file operation and undo ends in a notice.
+            guard let n = n else { return }
+            refreshFiles()
+            selectedFileIDs = selectedFileIDs.filter { FileManager.default.fileExists(atPath: $0.path) }
+            Shelf.shared.prune()
+            search.invalidate()
+            if searchingAll { runGlobalSearch() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                if ops.notice?.id == n.id { ops.notice = nil }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .folderTopPanelDidShow)) { _ in
+            refreshInBackground()
+            search.panelShown()
+            Shelf.shared.prune()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .folderTopPanelDidHide)) { _ in
+            search.panelHidden()
+            prompt = nil
+        }
         .onChange(of: store.selectedFolderID) { _ in
-            currentURL = store.selectedFolder?.url
+            currentURL = pendingURL ?? store.selectedFolder?.url
+            pendingURL = nil
+            tagFilter = nil
             widths = store.currentWidths
             refreshFiles()
         }
@@ -1223,10 +1393,126 @@ struct DetailView: View {
             refreshFiles()
         }
         .onReceive(timer) { _ in
-            refreshFiles()
+            if folderTopWindow?.isVisible != false { refreshInBackground() }
         }
     }
     
+    // MARK: Tag filter, search, notices
+
+    @ViewBuilder
+    private var tagFilterBar: some View {
+        let counts = tagCounts((searchingAll ? search.results : files).filter(matchesSearch))
+        let all = counts.map { $0.tag } + (tagFilter.map { f in counts.contains { $0.tag.name == f } ? [] : [FileTag(name: f, color: FileTags.known()[f] ?? 0)] } ?? [])
+        // A narrow panel moves the dots into the menu so the folder name stays readable.
+        let room = max(0, min(7, Int((detailWidth - 430) / 22)))
+        let shown = all.enumerated().filter { $0.offset < room || $0.element.name == tagFilter }.map { $0.element }
+        HStack(spacing: 0) {
+            ForEach(shown, id: \.name) { tag in
+                let on = tagFilter == tag.name
+                Button(action: { tagFilter = on ? nil : tag.name; HoverTooltip.shared.hide() }) {
+                    HStack(spacing: 4) {
+                        TagDot(color: tag.color, size: 10)
+                        if on {
+                            Text(tag.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                                .foregroundColor(Theme.textPrimary)
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                                .foregroundColor(Theme.textSecondary)
+                        }
+                    }
+                    .padding(.horizontal, on ? 8 : 6)
+                    .frame(height: 28)
+                    .background(Capsule(style: .continuous).fill(on ? Color.primary.opacity(0.10) : Color.clear).frame(height: 22))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverTip("\(tag.name)  \(counts.first { $0.tag.name == tag.name }?.count ?? 0)")
+            }
+            if all.count > room {
+                Menu {
+                    ForEach(all.dropFirst(room).map { $0 }, id: \.name) { tag in
+                        Button(tag.name) { tagFilter = tag.name }
+                    }
+                } label: { Image(systemName: "tag") }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 28, height: 28)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func runGlobalSearch() {
+        search.search(searchAll ? searchText : "", roots: store.allMounts.map { $0.path })
+    }
+
+    @ViewBuilder
+    private var noticeBar: some View {
+        if let n = ops.notice {
+            HStack(spacing: 10) {
+                Text(n.text).font(.system(size: 12)).foregroundColor(Theme.textPrimary).lineLimit(1).truncationMode(.middle)
+                if n.canUndo && !ops.stack.isEmpty {
+                    Button(action: { ops.undo() }) {
+                        Image(systemName: "arrow.uturn.backward").font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .hoverTip("撤销")
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, n.canUndo ? 6 : 14)
+            .frame(minHeight: 32)
+            .background(Capsule(style: .continuous).fill(Theme.chrome))
+            .overlay(Capsule(style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+        }
+    }
+
+    /// Opens `dir` in the mounted folder it belongs to and selects `file` there.
+    private func reveal(_ dir: URL, select file: URL? = nil) {
+        guard let m = store.mount(containing: dir) else {
+            NSWorkspace.shared.activateFileViewerSelecting([file ?? dir])
+            return
+        }
+        searchText = ""
+        tagFilter = nil
+        if store.selectedFolderID == m.folder.id {
+            currentURL = dir
+            refreshFiles()
+        } else {
+            pendingURL = dir
+            store.select(workspace: m.workspace.id, folder: m.folder.id)
+        }
+        selectedFileIDs = []
+        selectionAnchorID = nil
+        guard let file = file else { return }
+        // After the new list is in place.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard let match = files.first(where: { $0.url.standardizedFileURL.path == file.standardizedFileURL.path }) else { return }
+            selectedFileIDs = [match.id]
+            selectionAnchorID = match.id
+            scrollTarget = match.id
+        }
+    }
+
+    private func promptNewFolder() {
+        guard let dir = currentURL ?? store.selectedFolder?.url else { return }
+        prompt = NamePrompt(title: "新建文件夹", text: "新建文件夹") { name in
+            if let made = ops.newFolder(named: name, in: dir) {
+                refreshFiles()
+                if let f = files.first(where: { $0.url.lastPathComponent == made.lastPathComponent }) {
+                    selectedFileIDs = [f.id]
+                    selectionAnchorID = f.id
+                    scrollTarget = f.id
+                }
+            }
+        }
+    }
+
     // Total width of every column to the right of the name column, including the
     // 15pt gap/divider that follows each one (and the gap after the name column).
     private var otherColumnsWidth: CGFloat {
@@ -1333,7 +1619,7 @@ struct DetailView: View {
                 LazyVStack(spacing: 2, pinnedViews: [.sectionHeaders]) {
                     Section {
                         if filteredFiles.isEmpty {
-                            Text(searchText.isEmpty ? "当前文件夹为空，或无法访问" : "没有找到匹配的文件")
+                            Text(emptyText)
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.textSecondary)
                                 .frame(maxWidth: .infinity)
@@ -1342,6 +1628,7 @@ struct DetailView: View {
                             ForEach(filteredFiles) { file in
                                 FileRowView(
                                     file: file,
+                                    location: searchingAll ? store.location(of: file.url) : nil,
                                     isSelected: selectedFileIDs.contains(file.id),
                                     columns: visibleColumns,
                                     nameWidth: nameW,
@@ -1385,7 +1672,7 @@ struct DetailView: View {
                 .font(.system(size: 36))
                 .foregroundColor(Theme.textSecondary)
                 .padding(.bottom, 8)
-            Text(searchText.isEmpty ? "当前文件夹为空，或无法访问" : "没有找到匹配的文件")
+            Text(emptyText)
                 .font(.system(size: 12))
                 .foregroundColor(Theme.textSecondary)
             Spacer()
@@ -1404,6 +1691,7 @@ struct DetailView: View {
                 ForEach(filteredFiles) { file in
                     FileCardView(
                         file: file,
+                        location: searchingAll ? store.location(of: file.url) : nil,
                         isSelected: selectedFileIDs.contains(file.id),
                         onClick: { shift, cmd in selectFile(file, shift: shift, command: cmd) },
                         onDoubleClick: { handleFileDoubleTap(file: file) },
@@ -1444,20 +1732,42 @@ struct DetailView: View {
             files = []
             return
         }
-        
-        let fm = FileManager.default
+        setFiles(Self.list(folderURL))
+    }
+
+    /// Listing a big folder takes a few hundred ms, so the periodic refresh stays off the main
+    /// thread.
+    private func refreshInBackground() {
+        guard let folderURL = currentURL ?? store.selectedFolder?.url else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let fresh = Self.list(folderURL)
+            DispatchQueue.main.async {
+                if folderURL == currentURL ?? store.selectedFolder?.url { setFiles(fresh) }
+            }
+        }
+    }
+
+    private func setFiles(_ fresh: [LocalFile]) {
+        files = fresh
+        FileTags.learn(Array(Set(fresh.flatMap { $0.tags })))
+    }
+
+    private static func list(_ folderURL: URL) -> [LocalFile] {
         do {
-            let urls = try fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .localizedTypeDescriptionKey, .localizedNameKey], options: [.skipsHiddenFiles])
-            files = urls.map { LocalFile(url: $0) }
+            let urls = try FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .localizedTypeDescriptionKey, .localizedNameKey], options: [.skipsHiddenFiles])
+            return urls.map { LocalFile(url: $0) }
         } catch {
             print("Failed to read directory \(folderURL.path): \(error)")
-            files = []
+            return []
         }
     }
     
     func handleFileDoubleTap(file: LocalFile) {
-        if file.isDirectory {
+        if file.isDirectory && searchingAll {
+            reveal(file.url)
+        } else if file.isDirectory {
             currentURL = file.url
+            tagFilter = nil
             searchText = ""          // start fresh in the new folder, like Finder
             selectedFileIDs = []
             selectionAnchorID = nil
@@ -1485,6 +1795,10 @@ struct DetailView: View {
     /// Returns true when the key was consumed.
     private func handlePreviewKey(_ event: NSEvent) -> Bool {
         if event.window?.firstResponder is NSText { return false }   // typing in the search field
+        if event.keyCode == 6, event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {   // ⌘Z
+            if prompt == nil && !ops.stack.isEmpty { ops.undo(); return true }
+            return false
+        }
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         let preview = PreviewController.shared
         switch event.keyCode {
@@ -1561,48 +1875,83 @@ struct DetailView: View {
     // selection (like Finder); otherwise it acts on just that one file. Built as
     // plain data so the AppKit interaction layer can show it as an NSMenu.
     private func menuItems(for file: LocalFile) -> [RowMenuItem] {
-        if selectedFileIDs.contains(file.id) && selectedFileIDs.count > 1 {
-            let targets = filteredFiles.filter { selectedFileIDs.contains($0.id) }
-            return [
-                RowMenuItem(title: "在访达中显示（\(targets.count) 项）") {
-                    NSWorkspace.shared.activateFileViewerSelecting(targets.map { $0.url })
-                },
-                RowMenuItem(title: "拷贝（\(targets.count) 项）") { copyToPasteboard(targets) },
-                .separator,
-                RowMenuItem(title: "移到废纸篓（\(targets.count) 项）") { trashFiles(targets) },
-            ]
-        } else {
-            return [
-                RowMenuItem(title: "打开") { handleFileDoubleTap(file: file) },
-                RowMenuItem(title: "在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([file.url]) },
-                .separator,
-                RowMenuItem(title: "重命名…") { renameFile(file) },
-                RowMenuItem(title: "拷贝") { copyToPasteboard([file]) },
-                .separator,
-                RowMenuItem(title: "移到废纸篓") { trashFiles([file]) },
-            ]
+        let multi = selectedFileIDs.contains(file.id) && selectedFileIDs.count > 1
+        let targets = multi ? filteredFiles.filter { selectedFileIDs.contains($0.id) } : [file]
+        let urls = targets.map { $0.url }
+        let n = multi ? "（\(targets.count) 项）" : ""
+        var items: [RowMenuItem] = []
+        if !multi { items.append(RowMenuItem(title: "打开") { handleFileDoubleTap(file: file) }) }
+        items.append(RowMenuItem(title: "在访达中显示" + n) { NSWorkspace.shared.activateFileViewerSelecting(urls) })
+        if searchingAll && !multi {
+            items.append(RowMenuItem(title: "打开所在位置") { reveal(file.url.deletingLastPathComponent(), select: file.url) })
         }
+        items.append(.separator)
+        items.append(RowMenuItem(title: "标签" + n, children: tagMenu(targets)))
+        let places = movePlaces(urls)
+        if !places.isEmpty { items.append(RowMenuItem(title: "移动到" + n, children: places)) }
+        items.append(RowMenuItem(title: "放入暂存架" + n) { Shelf.shared.add(urls) })
+        items.append(.separator)
+        if !multi { items.append(RowMenuItem(title: "重命名…") { renameFile(file) }) }
+        items.append(RowMenuItem(title: "拷贝" + n) { copyToPasteboard(targets) })
+        items.append(RowMenuItem(title: "拷贝路径" + n) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(urls.map { $0.path }.joined(separator: "\n"), forType: .string)
+        })
+        // An archive holds one folder's files; results from several folders can't share one.
+        if Set(urls.map { $0.deletingLastPathComponent().standardizedFileURL.path }).count == 1 {
+            items.append(RowMenuItem(title: "压缩" + n) { ops.zip(urls) { _ in } })
+        }
+        items.append(.separator)
+        if let last = ops.stack.last { items.append(RowMenuItem(title: "撤销“\(last.title)”") { ops.undo() }) }
+        items.append(RowMenuItem(title: "移到废纸篓" + n) { trashFiles(targets) })
+        return items
+    }
+
+    private func tagMenu(_ targets: [LocalFile]) -> [RowMenuItem] {
+        let urls = targets.map { $0.url }
+        var items = FileTags.menuTags(favorites: FileTags.finderFavorites(), known: FileTags.known()).map { tag -> RowMenuItem in
+            var item = RowMenuItem(title: tag.name) { ops.toggleTag(tag, on: urls) }
+            item.image = tag.swatch
+            item.checked = targets.allSatisfy { $0.tags.contains { $0.name == tag.name } }
+            return item
+        }
+        if !items.isEmpty { items.append(.separator) }
+        items.append(RowMenuItem(title: "新建标签…") {
+            prompt = NamePrompt(title: "新建标签", text: "") { name in
+                ops.toggleTag(FileTag(name: name, color: FileTags.known()[name] ?? 0), on: urls)
+            }
+        })
+        return items
+    }
+
+    /// Every other mounted folder: this workspace's first, then the rest.
+    private func movePlaces(_ urls: [URL]) -> [RowMenuItem] {
+        let parents = Set(urls.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+        let here = Set((store.selectedWorkspace?.folders ?? []).map { $0.id })
+        func usable(_ f: FolderItem) -> Bool {
+            let path = f.url.standardizedFileURL.path
+            // Not where it already is, and not into itself.
+            return parents != [path] && !urls.contains { path == $0.standardizedFileURL.path || path.hasPrefix($0.standardizedFileURL.path + "/") }
+        }
+        let mounts = store.allMounts.filter(usable)
+        func item(_ f: FolderItem) -> RowMenuItem {
+            var m = RowMenuItem(title: f.displayName) { ops.move(urls, to: f.url) {} }
+            m.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            return m
+        }
+        let mine = mounts.filter { here.contains($0.id) }.map(item), others = mounts.filter { !here.contains($0.id) }.map(item)
+        return mine + (mine.isEmpty || others.isEmpty ? [] : [.separator]) + others
     }
 
     func renameFile(_ file: LocalFile) {
-        let alert = NSAlert()
-        alert.messageText = "重命名"
-        alert.informativeText = "为“\(file.name)”输入新名称："
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        field.stringValue = file.url.lastPathComponent
-        alert.accessoryView = field
-        alert.addButton(withTitle: "重命名")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !newName.isEmpty, newName != file.url.lastPathComponent else { return }
-            let dest = file.url.deletingLastPathComponent().appendingPathComponent(newName)
-            do {
-                try FileManager.default.moveItem(at: file.url, to: dest)
+        prompt = NamePrompt(title: "重命名", text: file.url.lastPathComponent) { newName in
+            guard newName != file.url.lastPathComponent, !newName.contains("/") else { return }
+            if let dest = ops.rename(file.url, to: newName) {
                 refreshFiles()
-            } catch {
-                NSSound.beep()
-                print("Rename failed: \(error)")
+                if let f = files.first(where: { $0.url.lastPathComponent == dest.lastPathComponent }) {
+                    selectedFileIDs = [f.id]
+                    selectionAnchorID = f.id
+                }
             }
         }
     }
@@ -1614,46 +1963,15 @@ struct DetailView: View {
     }
 
     func trashFiles(_ files: [LocalFile]) {
-        for file in files {
-            do {
-                try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
-                selectedFileIDs.remove(file.id)
-                if selectionAnchorID == file.id { selectionAnchorID = nil }
-            } catch {
-                NSSound.beep()
-                print("Trash failed: \(error)")
-            }
-        }
-        refreshFiles()
+        ops.trash(files.map { $0.url })
     }
-    
+
     func handleDrop(providers: [NSItemProvider], destFolder: FolderItem) -> Bool {
         let destURL = currentURL ?? destFolder.url
-        for provider in providers {
-            _ = provider.loadObject(ofClass: URL.self) { url, error in
-                if let sourceURL = url {
-                    let dest = destURL.appendingPathComponent(sourceURL.lastPathComponent)
-                    DispatchQueue.main.async {
-                        do {
-                            try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
-                            
-                            if FileManager.default.fileExists(atPath: dest.path) {
-                                let ext = sourceURL.pathExtension
-                                let base = sourceURL.deletingPathExtension().lastPathComponent
-                                // No trailing dot for extension-less files/folders.
-                                let newName = ext.isEmpty ? "\(base)_副本" : "\(base)_副本.\(ext)"
-                                let newDest = destURL.appendingPathComponent(newName)
-                                try FileManager.default.copyItem(at: sourceURL, to: newDest)
-                            } else {
-                                try FileManager.default.copyItem(at: sourceURL, to: dest)
-                            }
-                            refreshFiles()
-                        } catch {
-                            print("File drop copy error: \(error)")
-                        }
-                    }
-                }
-            }
+        loadFileURLs(providers) { urls in
+            // A row dragged a little and let go in its own folder is not a copy request.
+            let incoming = urls.filter { $0.deletingLastPathComponent().standardizedFileURL.path != destURL.standardizedFileURL.path }
+            if !incoming.isEmpty { ops.copy(incoming, to: destURL) {} }
         }
         return true
     }
@@ -1726,10 +2044,233 @@ struct ColumnDropDelegate: DropDelegate {
     }
 }
 
+// MARK: - Tag dots
+
+struct TagDot: View {
+    let color: Int
+    var size: CGFloat = 9
+    var body: some View {
+        if let c = FileTag.nsColor(color) {
+            Circle().fill(Color(nsColor: c)).frame(width: size, height: size)
+        } else {
+            Circle().stroke(Theme.textSecondary, lineWidth: 1).frame(width: size - 1, height: size - 1)
+        }
+    }
+}
+
+/// Up to three overlapping dots at the end of the name, like Finder.
+struct TagDots: View {
+    let tags: [FileTag]
+    var body: some View {
+        if !tags.isEmpty {
+            HStack(spacing: -3) {
+                ForEach(tags.suffix(3), id: \.name) { TagDot(color: $0.color) }
+            }
+            .accessibilityLabel(tags.map { $0.name }.joined(separator: "、"))
+        }
+    }
+}
+
+extension Text {
+    func appendingName(_ name: String, spaced: Bool) -> Text {
+        self + Text((spaced ? " " : "") + name).font(.system(size: 11)).foregroundColor(Theme.textPrimary)
+    }
+}
+
+// MARK: - Name prompt
+
+struct NamePrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let text: String
+    let commit: (String) -> Void
+}
+
+/// Asks for a name inside the panel. An NSAlert would need FolderTop to become the active app,
+/// which rearranges Stage Manager.
+struct NamePromptView: View {
+    let prompt: NamePrompt
+    let close: () -> Void
+    @State private var text: String
+    @FocusState private var focused: Bool
+
+    init(prompt: NamePrompt, close: @escaping () -> Void) {
+        self.prompt = prompt
+        self.close = close
+        _text = State(initialValue: prompt.text)
+    }
+
+    private func commit() {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        close()
+        prompt.commit(name)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25).contentShape(Rectangle()).onTapGesture(perform: close)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(prompt.title).font(.system(size: 13, weight: .bold)).foregroundColor(Theme.textPrimary)
+                TextField("", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .focused($focused)
+                    .onSubmit(commit)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("取消", action: close)
+                    Button("确定", action: commit).buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(16)
+            .frame(width: 340)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.chrome))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
+        }
+        .onExitCommand(perform: close)
+        .onAppear {
+            isPromptOpen = true
+            folderTopWindow?.makeKey()
+            DispatchQueue.main.async { focused = true }
+        }
+        .onDisappear {
+            isPromptOpen = false
+            hidePanelIfMouseLeft()
+        }
+    }
+}
+
+// MARK: - Shelf view
+
+struct ShelfView: View {
+    @ObservedObject var shelf = Shelf.shared
+    @State private var isTargeted = false
+    // A drag that starts and ends on the shelf must not take the file off it.
+    @State private var droppedOnSelf = DropFlag()
+    final class DropFlag { var hit = false }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 6) {
+                    Image(systemName: shelf.items.isEmpty ? "tray" : "tray.full.fill")
+                        .font(.system(size: 12))
+                    Text("暂存架").font(.system(size: 12, weight: .medium))
+                    if !shelf.items.isEmpty {
+                        Text("\(shelf.items.count)").font(.system(size: 11)).foregroundColor(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .foregroundColor(Theme.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .contentShape(Rectangle())
+                .overlay {
+                    // Dragging the title drags everything.
+                    if !shelf.items.isEmpty { interaction(for: shelf.items, tip: nil, open: nil) }
+                }
+                if !shelf.items.isEmpty {
+                    Button(action: { shelf.clear() }) {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundColor(Theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .hoverTip("清空暂存架")
+                    .padding(.trailing, 3)
+                }
+            }
+            if !shelf.items.isEmpty {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(shelf.items, id: \.self) { url in
+                            ShelfRow(url: url, onRemove: { shelf.remove([url]) }) {
+                                interaction(for: [url], tip: url.lastPathComponent) { NSWorkspace.shared.open(url) }
+                            }
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(shelf.items.count, 4)) * 28)
+                .padding(.bottom, 4)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isTargeted ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isTargeted ? Color.accentColor : Color.primary.opacity(0.18),
+                              style: StrokeStyle(lineWidth: 1, dash: shelf.items.isEmpty ? [4, 3] : []))
+        )
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isTargeted) { providers in
+            droppedOnSelf.hit = true
+            loadFileURLs(providers) { shelf.add($0) }
+            return true
+        }
+    }
+
+    private func interaction(for urls: [URL], tip: String?, open: (() -> Void)?) -> RowInteractionView {
+        RowInteractionView(
+            toolTip: tip,
+            dragURLs: { droppedOnSelf.hit = false; return urls },
+            onClick: { _, _ in },
+            onDoubleClick: { open?() },
+            onHover: { _ in },
+            menuItems: {
+                [RowMenuItem(title: "在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(urls) },
+                 RowMenuItem(title: urls.count > 1 ? "清空暂存架" : "移出暂存架") { shelf.remove(urls) }]
+            },
+            onDragEnded: { accepted in
+                if accepted && !droppedOnSelf.hit { shelf.remove(urls) }
+            }
+        )
+    }
+}
+
+struct ShelfRow<Interaction: View>: View {
+    let url: URL
+    let onRemove: () -> Void
+    @ViewBuilder let interaction: () -> Interaction
+    @State private var isHovering = false
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 6) {
+                FileIconView(url: url)
+                Text(url.lastPathComponent)
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, isHovering ? 28 : 8)
+            .frame(height: 28)
+            .overlay(interaction())
+            if isHovering {
+                Button(action: onRemove) {
+                    Image(systemName: "minus.circle.fill").font(.system(size: 11)).foregroundColor(Theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+                .hoverTip("移出暂存架")
+            }
+        }
+        .background(isHovering ? Color.primary.opacity(0.07) : Color.clear)
+        .onHover { isHovering = $0 }
+    }
+}
+
 // MARK: - File Row View (List mode)
 
 struct FileRowView: View {
     let file: LocalFile
+    let location: String?   // shown for results from other folders
     let isSelected: Bool
     // Visible columns in display order (matches the header).
     let columns: [FileColumn]
@@ -1758,8 +2299,16 @@ struct FileRowView: View {
                     .truncationMode(.middle)
                     .font(.system(size: 13))
                     .foregroundColor(Theme.textPrimary)
-                    .help(file.name)
+                    .layoutPriority(1)
+                if let location = location {
+                    Text(location)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.textTertiary)
+                }
                 Spacer(minLength: 0)
+                TagDots(tags: file.tags)
             }
             .frame(width: nameWidth, alignment: .leading)
             Spacer().frame(width: 15)
@@ -1787,7 +2336,7 @@ struct FileRowView: View {
         // multi-item drag session so a whole selection drags out together.
         .overlay(
             RowInteractionView(
-                toolTip: file.name,
+                toolTip: location.map { "\(file.name)\n\($0)" } ?? file.name,
                 dragURLs: dragURLs,
                 onClick: onClick,
                 onDoubleClick: onDoubleClick,
@@ -1836,6 +2385,7 @@ struct FileRowView: View {
 
 struct FileCardView: View {
     let file: LocalFile
+    let location: String?   // shown for results from other folders
     let isSelected: Bool
     let onClick: (Bool, Bool) -> Void
     let onDoubleClick: () -> Void
@@ -1850,11 +2400,14 @@ struct FileCardView: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 40, height: 40)
             
-            Text(file.name)
+            file.tags.suffix(3).reduce(Text("")) { text, tag in
+                text + Text(Image(systemName: tag.color == 0 ? "circle" : "circle.fill"))
+                    .font(.system(size: 8))
+                    .foregroundColor(FileTag.nsColor(tag.color).map { Color(nsColor: $0) } ?? Theme.textSecondary)
+            }
+            .appendingName(file.name, spaced: !file.tags.isEmpty)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
-                .font(.system(size: 11))
-                .foregroundColor(Theme.textPrimary)
                 .frame(height: 32, alignment: .top)
         }
         .frame(width: 75, height: 90)
@@ -1873,7 +2426,7 @@ struct FileCardView: View {
         .animation(.easeOut(duration: 0.12), value: isHovering)
         .overlay(
             RowInteractionView(
-                toolTip: file.name,
+                toolTip: location.map { "\(file.name)\n\($0)" } ?? file.name,
                 dragURLs: dragURLs,
                 onClick: onClick,
                 onDoubleClick: onDoubleClick,
@@ -1890,6 +2443,9 @@ struct FileCardView: View {
 struct RowMenuItem {
     let title: String?
     let action: (() -> Void)?
+    var image: NSImage? = nil
+    var checked = false
+    var children: [RowMenuItem]? = nil
     init(title: String?, action: (() -> Void)?) {
         self.title = title
         self.action = action
@@ -1897,6 +2453,11 @@ struct RowMenuItem {
     init(title: String, _ action: @escaping () -> Void) {
         self.title = title
         self.action = action
+    }
+    init(title: String, children: [RowMenuItem]) {
+        self.title = title
+        self.action = nil
+        self.children = children
     }
     static let separator = RowMenuItem(title: nil, action: nil)
 }
@@ -1913,6 +2474,7 @@ struct RowInteractionView: NSViewRepresentable {
     let onDoubleClick: () -> Void
     let onHover: (Bool) -> Void
     let menuItems: () -> [RowMenuItem]
+    var onDragEnded: ((Bool) -> Void)? = nil   // true when the drop was accepted
 
     func makeNSView(context: Context) -> RowInteractionNSView {
         let v = RowInteractionNSView()
@@ -1929,6 +2491,7 @@ struct RowInteractionView: NSViewRepresentable {
         v.onDoubleClick = onDoubleClick
         v.onHover = onHover
         v.menuItemsProvider = menuItems
+        v.onDragEnded = onDragEnded
     }
 }
 
@@ -1938,6 +2501,7 @@ final class RowInteractionNSView: NSView, NSDraggingSource {
     var onDoubleClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
     var menuItemsProvider: (() -> [RowMenuItem])?
+    var onDragEnded: ((Bool) -> Void)?
     /// Full file name, shown in HoverTooltip after the mouse rests on the row for 1.5s.
     var hoverText: String?
     private var hoverTimer: Timer?
@@ -2032,19 +2596,31 @@ final class RowInteractionNSView: NSView, NSDraggingSource {
         [.copy, .move, .generic]
     }
 
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDragEnded?(operation != [])
+    }
+
     // Right-click menu, built fresh from the current selection each time.
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let items = menuItemsProvider?(), !items.isEmpty else { return nil }
+        return buildMenu(items)
+    }
+
+    private func buildMenu(_ items: [RowMenuItem]) -> NSMenu {
         let menu = NSMenu()
         for it in items {
-            if it.title == nil {
-                menu.addItem(.separator())
+            guard let title = it.title else { menu.addItem(.separator()); continue }
+            let mi = NSMenuItem(title: title, action: #selector(handleMenu(_:)), keyEquivalent: "")
+            mi.image = it.image
+            mi.state = it.checked ? .on : .off
+            if let children = it.children {
+                mi.action = nil
+                mi.submenu = buildMenu(children)
             } else {
-                let mi = NSMenuItem(title: it.title!, action: #selector(handleMenu(_:)), keyEquivalent: "")
                 mi.target = self
                 mi.representedObject = MenuActionBox(it.action)
-                menu.addItem(mi)
             }
+            menu.addItem(mi)
         }
         return menu
     }
@@ -2185,7 +2761,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var localMouseMonitor: Any?
     private var edgeTriggered = false
     private var dwellTimer: Timer?
-    
+    private var dragCountAtMouseDown = NSPasteboard(name: .drag).changeCount
+    private var shownByDrag = false
+    private var isDraggingFiles: Bool {
+        let pb = NSPasteboard(name: .drag)
+        return pb.changeCount != dragCountAtMouseDown && pb.types?.contains(.fileURL) == true
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Create Status Item (Menu Bar Icon)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2265,8 +2847,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func startEdgeMonitor() {
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            self?.checkTopEdge()
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            guard let self = self else { return }
+            switch event.type {
+            case .leftMouseDown:
+                self.dragCountAtMouseDown = NSPasteboard(name: .drag).changeCount
+            case .leftMouseDragged:
+                // Files carried to the top edge open the panel too, so they can be dropped on
+                // the shelf or into a folder. Moving a window there does not.
+                if self.edgeTriggered || self.dwellTimer != nil || self.screenForTopCenter(at: NSEvent.mouseLocation) != nil {
+                    if self.isDraggingFiles { self.checkTopEdge() }
+                }
+            case .leftMouseUp:
+                if self.shownByDrag {
+                    self.shownByDrag = false
+                    hidePanelIfMouseLeft(after: 0.6)
+                }
+            default:
+                self.checkTopEdge()
+            }
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
             self?.checkTopEdge()
@@ -2297,6 +2898,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.dwellTimer = nil
                     if !self.edgeTriggered, let s = self.screenForTopCenter(at: NSEvent.mouseLocation) {
                         self.edgeTriggered = true
+                        self.shownByDrag = NSEvent.pressedMouseButtons & 1 != 0
                         self.showWindowOnScreen(s)
                     }
                 }

@@ -120,6 +120,118 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     let laptop = NSRect(x: 0, y: 0, width: 1000, height: 500)
     check(PanelSize.fit(NSSize(width: 1200, height: 611), in: laptop) == NSSize(width: 1000, height: 500), "fit shrinks to small screen")
     check(PanelSize.fit(NSSize(width: 800, height: 400), in: laptop) == NSSize(width: 800, height: 400), "fit never grows")
+    // Mounts and locations
+    st.select(workspace: study.id, folder: cv.id)
+    check(st.allMounts.map { $0.path } == ["/tmp/cv", "/tmp/dl", "/tmp/w"], "allMounts: this workspace first, no duplicates: \(st.allMounts.map { $0.path })")
+    check(st.mount(containing: URL(fileURLWithPath: "/tmp/w/sub"))?.workspace.id == work.id, "mount found in another workspace")
+    check(st.mount(containing: URL(fileURLWithPath: "/tmp/cvx")) == nil, "sibling with same prefix is not inside")
+    check(st.location(of: URL(fileURLWithPath: "/tmp/dl/a/b.txt")) == "Downloads › a", "location label")
+
+    // Scratch folder for everything that touches disk
+    let fm = FileManager.default
+    let box = fm.temporaryDirectory.appendingPathComponent("foldertop-tests-\(UUID().uuidString)").resolvingSymlinksInPath()
+    try! fm.createDirectory(at: box, withIntermediateDirectories: true)
+    func file(_ p: String, _ text: String = "x") -> URL {
+        let u = box.appendingPathComponent(p)
+        try! fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! text.data(using: .utf8)!.write(to: u)
+        return u
+    }
+    func exists(_ u: URL) -> Bool { fm.fileExists(atPath: u.path) }
+
+    // Tags (a URL caches its resource values, so ask through a fresh one)
+    func again(_ u: URL) -> URL { URL(fileURLWithPath: u.path) }
+    let tf = file("tags/t.txt")
+    check(FileTags.read(tf).isEmpty, "no tags")
+    let cc = FileTag(name: "coffee chat", color: 1), red = FileTag(name: "下载专用", color: 6)
+    try! FileTags.write([cc, red], to: tf)
+    check(FileTags.read(tf) == [cc, red], "tags keep names and colours")
+    check((try! tf.resourceValues(forKeys: [.tagNamesKey])).tagNames == ["coffee chat", "下载专用"], "system reads the same tags")
+    try! FileTags.write([cc], to: tf)
+    check((try! again(tf).resourceValues(forKeys: [.labelNumberKey])).labelNumber == 1, "legacy label follows the last colour")
+    try! FileTags.write([], to: tf)
+    check((try! again(tf).resourceValues(forKeys: [.tagNamesKey])).tagNames ?? [] == [], "tags removed for the system too")
+    check(((try! again(tf).resourceValues(forKeys: [.labelNumberKey])).labelNumber ?? 0) == 0, "no leftover label")
+    check(LocalFile(url: tf).tags.isEmpty, "LocalFile carries tags")
+    let known = ["下载专用": 6, "598": 5, "Offer-ms": 2, "resume & CL": 4, "coffee chat": 1]
+    let favs = ["", "下载专用", "598", "Offer-ms", "resume & CL", "540", "coffee chat"]
+    check(FileTags.inferColors(favs, known: known) == ["540": 3], "only colour left between neighbours: purple")
+    check(FileTags.inferColors(["a", "b"], known: [:]).isEmpty, "unknown colours are not guessed")
+    check(FileTags.menuTags(favorites: favs, known: known).first == red, "menu starts with Finder's favourites")
+    FileTags.learn([FileTag(name: "n", color: 0)], d); FileTags.learn([FileTag(name: "n", color: 3)], d); FileTags.learn([FileTag(name: "n", color: 0)], d)
+    check(FileTags.known(d)["n"] == 3, "a learned colour is not lost")
+
+    // Index
+    _ = file("ix/Downloads/Report Final.pdf"); _ = file("ix/Downloads/sub/my report.txt"); _ = file("ix/Downloads/亚马逊 BI 求职.txt")
+    _ = file("ix/Downloads/node_modules/report.js"); _ = file("ix/Downloads/.hidden/report.txt"); _ = file("ix/Downloads/X.app/report"); _ = file("ix/other/cafe\u{301}.txt")
+    let r1 = box.appendingPathComponent("ix/Downloads").path, r2 = box.appendingPathComponent("ix/other").path
+    check(FileIndex.distinctRoots([r1, r1 + "/sub", r2, r1]) == [r1, r2], "nested and repeated roots collapse")
+    check(FileIndex.distinctRoots([r1, r1 + "/node_modules/x"]).count == 2, "a root inside a skipped folder stays")
+    let ix = FileIndex(roots: [r1, r2]); var steps = 0
+    ix.build(step: 1, progress: { steps += 1 })
+    check(steps > 1, "partial results while indexing")
+    check(ix.search("REPORT").map { ($0.path as NSString).lastPathComponent } == ["Report Final.pdf", "my report.txt"], "case-insensitive, prefix first, skipped folders left out")
+    check(ix.search("bi 亚马逊").count == 1, "every word must match, any order")
+    check(ix.search("bi 亚马逊").first?.path == r1 + "/亚马逊 BI 求职.txt", "full path rebuilt")
+    check(ix.search("caf\u{e9}").count == 1, "composed query finds decomposed name")
+    check(ix.search("sub").first?.isDirectory == true, "folders are found")
+    check(ix.search("   ").isEmpty && ix.search("zzz").isEmpty, "empty and missing queries")
+
+    // Operations + undo (done callbacks land on the main queue)
+    let ops = FileOps()
+    func wait(_ body: (@escaping () -> Void) -> Void) {
+        var done = false
+        body { done = true }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+    let a = file("ops/a.txt", "A"), dirB = box.appendingPathComponent("ops/B")
+    check(ops.newFolder(named: "B", in: box.appendingPathComponent("ops")) != nil && exists(dirB), "new folder")
+    let bTxt = ops.rename(a, to: "b.txt")!
+    check(exists(bTxt) && !exists(a), "rename")
+    _ = file("ops/B/b.txt", "other")
+    wait { ops.move([bTxt], to: dirB, done: $0) }
+    check(exists(dirB.appendingPathComponent("b_副本.txt")) && !exists(bTxt), "move never overwrites")
+    check((try? String(contentsOf: dirB.appendingPathComponent("b.txt"), encoding: .utf8)) == "other", "existing file untouched")
+    ops.undo()
+    check(exists(bTxt), "undo move")
+    ops.undo()
+    check(exists(a) && !exists(bTxt), "undo rename")
+    ops.trash([a])
+    check(!exists(a), "trash")
+    ops.undo()
+    check((try? String(contentsOf: a, encoding: .utf8)) == "A", "undo trash brings the file back")
+    ops.trash([a]); _ = file("ops/a.txt", "new one"); ops.undo()
+    check((try? String(contentsOf: a, encoding: .utf8)) == "new one" && exists(box.appendingPathComponent("ops/a_副本.txt")), "undo trash does not overwrite a newer file")
+    wait { ops.copy([a], to: dirB, done: $0) }
+    check(exists(dirB.appendingPathComponent("a.txt")) && exists(a), "copy")
+    ops.undo()
+    check(!exists(dirB.appendingPathComponent("a.txt")) && exists(a), "undo copy")
+    check(FileOps.uniqueURL("noext", in: dirB).lastPathComponent == "noext", "free name kept")
+    var zipped: URL?
+    wait { done in ops.zip([a, dirB]) { zipped = $0; done() } }
+    check(zipped?.lastPathComponent == "归档.zip" && zipped.map(exists) == true, "zip several")
+    wait { done in ops.zip([dirB]) { zipped = $0; done() } }
+    check(zipped?.lastPathComponent == "B.zip", "zip one")
+    ops.undo()
+    check(zipped.map(exists) == false, "undo zip")
+    ops.toggleTag(red, on: [a]); ops.toggleTag(cc, on: [a, dirB])
+    check(FileTags.read(a) == [red, cc] && FileTags.read(dirB) == [cc], "tag several")
+    ops.toggleTag(cc, on: [a, dirB])
+    check(FileTags.read(a) == [red] && FileTags.read(dirB).isEmpty, "second toggle removes")
+    ops.undo()
+    check(FileTags.read(a) == [red, cc] && FileTags.read(dirB) == [cc], "undo tags")
+    check(ops.rename(a, to: "B") == nil && exists(a) && exists(dirB), "rename onto an existing name is refused")
+    check(tagCounts([LocalFile(url: a), LocalFile(url: dirB)]).first?.tag == cc, "filter dots: most used first")
+
+    // Shelf
+    let shelf = Shelf(defaults: d)
+    shelf.add([a, dirB, a])
+    check(shelf.items == [a, dirB], "shelf has no duplicates")
+    check(Shelf(defaults: d).items.map { $0.path } == [a.path, dirB.path], "shelf survives relaunch")
+    shelf.remove([dirB]); check(exists(dirB) && shelf.items == [a], "taking off the shelf leaves the file")
+    shelf.add([box.appendingPathComponent("gone")]); shelf.prune()
+    check(shelf.items == [a], "vanished files drop off")
+    try? fm.trashItem(at: box, resultingItemURL: nil)
     d.removePersistentDomain(forName: suite)
 
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")

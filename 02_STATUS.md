@@ -4,6 +4,7 @@ Last Updated: 2026-11-30
 
 ## Current State
 
+- 2026-11-30 (r15, v0.3.0)：**访达标签、跨目录搜索、右键扩展、撤销、暂存架**。逻辑在新文件 `Features.swift`，界面在 `App.swift`；用 `./build.sh` 构建。① 标签直接读写 xattr（系统 tagNames 接口会把颜色清零）并同步 FinderInfo 旧标签位。② 索引 `FileIndex`：单块字节缓冲，85 万文件约 51 MB、首建 7 秒，边建边出结果，面板收起 5 分钟后释放；不触发云盘下载。③ `FileOps` 统一文件操作和撤销，不覆盖同名。④ 改名/新建改用面板内输入框，不再用 NSAlert（会激活应用）。⑤ 定时刷新改到后台线程，面板隐藏时不跑。⑥ 在自己目录里误拖不再生成副本；“在访达中打开”图标原来用了不存在的符号，已换。未自动模拟：真实鼠标拖拽（拖到顶部弹面板、拖进拖出暂存架）。回滚：`~/reports/foldertop-20261130/backup-r14/`。
 - 2026-11-30 (r14)：**每个挂载目录各记各的排序和列宽**。原来排序全局一份，列宽只在内存里（重启就丢）。现按目录路径存 `FolderShelfSortByFolder` / `FolderShelfColumnWidthsByFolder`（同一文件夹挂在多个工作区共用一份，子文件夹跟随挂载目录）；没设过的目录沿用旧全局排序（只读不再写）。单测 52 条过；屏幕外界面实测：点表头排序→切换→切回→重开、列宽设置→切换→切回→重开均正确，真实鼠标拖分隔线的手势未能自动模拟（该控件代码未改）。回滚：`~/reports/foldertop-20261130/backup/`。
 - 2026-11-23 (r13)：**撤回 r12 的激活**。用户实测 r12 仍闪：台前调度下每多一次激活（FolderTop 自己、Obsidian Opener 小程序）都会把当前舞台挤到右侧条。真正修法在打开方：Obsidian Opener 改为 LSUIElement（永不上前台），Obsidian 插件 opener-tabs 1.0.3 收到文件后自己把窗口拉到最前。FolderTop 回到普通 `NSWorkspace.open`。回滚同 r12 备份。
 - 2026-11-23 (r12)：**双击文件后打开它的应用到前台**。FolderTop 是从不激活的 nonactivating 面板，macOS 14+ 只有前台应用能把焦点交出去，原来 `NSWorkspace.open` 只把文件送过去、目标应用留在后台（台前调度下只在右侧条里闪一下；冷启动那次因为是新启动才到前台）。改为 `openBringingToFront`：双击那一刻 `NSApp.activate()`（同 r10 添加文件夹的做法），`yieldActivation` 给打开该文件的应用，再用 `activates=true` 打开。脚本侧 Obsidian Opener 也会再 `open -a Obsidian`。单测全过、已装到 /Applications；真鼠标双击待用户确认。回滚：`~/reports/foldertop-20261123/backup/FolderTop.app`。
@@ -20,7 +21,7 @@ Last Updated: 2026-11-30
 - 已纳入 git 版本控制并发布 GitHub：https://github.com/hjinhao066/foldershelf （public，main 分支，Release v0.2.0）。
 - `/Applications/FolderShelf.app` 已替换为 v0.2.0 构建并重启验证运行正常。
 - root `App.swift` = `final/App.swift` = `working/claude_code/App.swift`（三份同步）。
-- 构建方式：`swiftc -parse-as-library -O App.swift -o <bin>` → 替换 bundle 内 `Contents/MacOS/FolderTop` → `codesign --force --sign -` → `open /Applications/FolderTop.app`。
+- 构建方式：`./build.sh`（旧方式：`swiftc -parse-as-library -O App.swift Features.swift -o <bin>`） → 替换 bundle 内 `Contents/MacOS/FolderTop` → `codesign --force --sign -` → `open /Applications/FolderTop.app`。
 
 ## History
 
