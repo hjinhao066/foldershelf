@@ -1,9 +1,10 @@
 # Project Status
 
-Last Updated: 2026-10-25
+Last Updated: 2026-11-30
 
 ## Current State
 
+- 2026-11-30 (r14)：**每个挂载目录各记各的排序和列宽**。原来排序全局一份，列宽只在内存里（重启就丢）。现按目录路径存 `FolderShelfSortByFolder` / `FolderShelfColumnWidthsByFolder`（同一文件夹挂在多个工作区共用一份，子文件夹跟随挂载目录）；没设过的目录沿用旧全局排序（只读不再写）。单测 52 条过；屏幕外界面实测：点表头排序→切换→切回→重开、列宽设置→切换→切回→重开均正确，真实鼠标拖分隔线的手势未能自动模拟（该控件代码未改）。回滚：`~/reports/foldertop-20261130/backup/`。
 - 2026-11-23 (r13)：**撤回 r12 的激活**。用户实测 r12 仍闪：台前调度下每多一次激活（FolderTop 自己、Obsidian Opener 小程序）都会把当前舞台挤到右侧条。真正修法在打开方：Obsidian Opener 改为 LSUIElement（永不上前台），Obsidian 插件 opener-tabs 1.0.3 收到文件后自己把窗口拉到最前。FolderTop 回到普通 `NSWorkspace.open`。回滚同 r12 备份。
 - 2026-11-23 (r12)：**双击文件后打开它的应用到前台**。FolderTop 是从不激活的 nonactivating 面板，macOS 14+ 只有前台应用能把焦点交出去，原来 `NSWorkspace.open` 只把文件送过去、目标应用留在后台（台前调度下只在右侧条里闪一下；冷启动那次因为是新启动才到前台）。改为 `openBringingToFront`：双击那一刻 `NSApp.activate()`（同 r10 添加文件夹的做法），`yieldActivation` 给打开该文件的应用，再用 `activates=true` 打开。脚本侧 Obsidian Opener 也会再 `open -a Obsidian`。单测全过、已装到 /Applications；真鼠标双击待用户确认。回滚：`~/reports/foldertop-20261123/backup/FolderTop.app`。
 - 2026-11-21 (r11)：**悬停 1.5 秒显示完整文件名 + 面板加宽并记住尺寸 + 去掉短列表顶部空白**。① 系统 toolTip 只在激活的应用里出现，FolderTop 永不激活所以悬停没反应；新增 `HoverTooltip`（自绘浮层，level=.popUpMenu，不吃鼠标），列表行和网格卡片悬停 1.5 秒出完整名，移开/点击/面板收起即消失。② 默认尺寸 660×440 → 960×540；拖边改大小后存 `FolderTopPanelSize`，下次照用；换到小屏只缩不放（`PanelSize.fit`），程序自己调尺寸不覆盖记录。③ 列表是横竖双向 ScrollView，内容不满一屏时 SwiftUI 会垂直居中，文件少的文件夹顶上空一大块；内容加 `minHeight: 视口高, alignment: .topLeading` 贴顶。离屏测量：400pt 视口里内容顶部 修复前 180 → 修复后 0。实机确认 960×540 五列全显示。悬停浮层未做真鼠标实测（用户正在用电脑）。单测 +5（PanelSize）。回滚：`~/reports/foldertop-20261121/backup/FolderTop-r10`。

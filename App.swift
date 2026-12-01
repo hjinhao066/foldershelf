@@ -34,6 +34,21 @@ enum SortField: String, Codable {
     case type
 }
 
+/// How one mounted folder is sorted.
+struct FolderSort: Codable, Equatable {
+    var field: SortField
+    var ascending: Bool
+}
+
+/// List column widths of one mounted folder.
+struct ColumnWidths: Codable, Equatable {
+    var name: CGFloat = 200   // auto-expands to fill when the window is wide
+    var type: CGFloat = 100
+    var dateModified: CGFloat = 120
+    var dateCreated: CGFloat = 120
+    var size: CGFloat = 70
+}
+
 // The optional columns shown to the right of the (always-first) name column.
 // Order is user-customizable by dragging the headers; visibility via the menu.
 enum FileColumn: String, Codable, CaseIterable, Identifiable {
@@ -464,11 +479,19 @@ class AppStore: ObservableObject {
     @Published var selectedFolderID: UUID? { didSet { persistSelection() } }
     /// Last folder the user opened in each workspace (workspace UUID → folder UUID).
     private var lastFolderByWorkspace: [String: String] = [:]
+    /// Each mounted folder's own sort, keyed by folder path: the same folder mounted in two
+    /// workspaces shares one setting, and removing/re-adding a folder keeps it.
+    @Published private(set) var folderSorts: [String: FolderSort] = [:]
+    /// Each mounted folder's own column widths, same keys. Not @Published: the view keeps the
+    /// live copy while dragging, this only remembers it.
+    private var folderWidths: [String: ColumnWidths] = [:]
     private var isLoading = false
     private let defaults: UserDefaults
 
     static let selectedWorkspaceKey = "FolderShelfSelectedWorkspaceID"
     static let lastFolderKey = "FolderShelfLastFolderByWorkspace"
+    static let folderSortsKey = "FolderShelfSortByFolder"
+    static let folderWidthsKey = "FolderShelfColumnWidthsByFolder"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -491,6 +514,39 @@ class AppStore: ObservableObject {
         selectedWorkspace?.folders.first(where: { $0.id == selectedFolderID })
     }
     
+    /// Sort for folders the user never sorted: the old app-wide setting, read but no longer
+    /// written, so sorting one folder can't change any other.
+    var defaultSort: FolderSort {
+        FolderSort(field: SortField(rawValue: defaults.string(forKey: "FolderShelfSortField") ?? "") ?? .dateModified,
+                   ascending: defaults.bool(forKey: "FolderShelfSortAscending"))
+    }
+
+    private func folderKey(_ folder: FolderItem) -> String { folder.url.standardizedFileURL.path }
+
+    /// The selected mounted folder's sort (its subfolders follow it).
+    var currentSort: FolderSort {
+        get { selectedFolder.flatMap { folderSorts[folderKey($0)] } ?? defaultSort }
+        set {
+            guard let folder = selectedFolder else { return }
+            folderSorts[folderKey(folder)] = newValue
+            if let data = try? JSONEncoder().encode(folderSorts) {
+                defaults.set(data, forKey: Self.folderSortsKey)
+            }
+        }
+    }
+
+    /// The selected mounted folder's column widths (defaults until the user drags a divider).
+    var currentWidths: ColumnWidths {
+        get { selectedFolder.flatMap { folderWidths[folderKey($0)] } ?? ColumnWidths() }
+        set {
+            guard let folder = selectedFolder else { return }
+            folderWidths[folderKey(folder)] = newValue
+            if let data = try? JSONEncoder().encode(folderWidths) {
+                defaults.set(data, forKey: Self.folderWidthsKey)
+            }
+        }
+    }
+
     func addWorkspace(name: String) {
         let ws = Workspace(name: name, folders: [])
         workspaces.append(ws)
@@ -573,6 +629,14 @@ class AppStore: ObservableObject {
         if let data = defaults.data(forKey: "FolderShelfWorkspaces"),
            let decoded = try? JSONDecoder().decode([Workspace].self, from: data) {
             workspaces = decoded
+        }
+        if let data = defaults.data(forKey: Self.folderSortsKey),
+           let decoded = try? JSONDecoder().decode([String: FolderSort].self, from: data) {
+            folderSorts = decoded
+        }
+        if let data = defaults.data(forKey: Self.folderWidthsKey),
+           let decoded = try? JSONDecoder().decode([String: ColumnWidths].self, from: data) {
+            folderWidths = decoded
         }
         lastFolderByWorkspace = defaults.dictionary(forKey: Self.lastFolderKey) as? [String: String] ?? [:]
         if let wsIDString = defaults.string(forKey: Self.selectedWorkspaceKey),
@@ -937,14 +1001,19 @@ struct DetailView: View {
     @State private var scrollTarget: URL? = nil
     @State private var gridColumnCount = 1
     private var gridStride: Int { viewMode == .grid ? gridColumnCount : 1 }
-    @State private var nameWidth: CGFloat = 200   // resizable; auto-expands to fill when the window is wide
     // Persisted so the list/grid choice survives app restarts.
     @AppStorage("FolderShelfViewMode") private var viewMode: ViewMode = .list
-    // Sort settings persist across launches (like Finder).
+    // Every mounted folder keeps its own sort (see AppStore.currentSort).
     // Default: newest-modified first, with no folder grouping, so a fresh install
     // opens straight into a pure "most recently modified on top" order.
-    @AppStorage("FolderShelfSortField") private var sortField: SortField = .dateModified
-    @AppStorage("FolderShelfSortAscending") private var sortAscending = false
+    private var sortField: SortField {
+        get { store.currentSort.field }
+        nonmutating set { store.currentSort.field = newValue }
+    }
+    private var sortAscending: Bool {
+        get { store.currentSort.ascending }
+        nonmutating set { store.currentSort.ascending = newValue }
+    }
     // When on, folders are grouped above files ("文件夹始终置顶", Finder's default).
     // Off by default → a pure single-key sort (everything strictly by modified date).
     @AppStorage("FolderShelfFoldersOnTop") private var foldersOnTop = false
@@ -961,10 +1030,8 @@ struct DetailView: View {
     @State private var draggingColumn: FileColumn? = nil
 
     // Resizable Columns Widths
-    @State private var typeWidth: CGFloat = 100
-    @State private var modifiedWidth: CGFloat = 120
-    @State private var createdWidth: CGFloat = 120
-    @State private var sizeWidth: CGFloat = 70
+    // (remembered per mounted folder, see AppStore.currentWidths)
+    @State private var widths = ColumnWidths()
     
     let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     
@@ -979,18 +1046,25 @@ struct DetailView: View {
     }
     private func columnWidth(_ c: FileColumn) -> CGFloat {
         switch c {
-        case .type: return typeWidth
-        case .dateModified: return modifiedWidth
-        case .dateCreated: return createdWidth
-        case .size: return sizeWidth
+        case .type: return widths.type
+        case .dateModified: return widths.dateModified
+        case .dateCreated: return widths.dateCreated
+        case .size: return widths.size
         }
+    }
+    private func remembered(_ key: WritableKeyPath<ColumnWidths, CGFloat>) -> Binding<CGFloat> {
+        Binding(get: { widths[keyPath: key] }, set: { setWidth(key, $0) })
+    }
+    private func setWidth(_ key: WritableKeyPath<ColumnWidths, CGFloat>, _ value: CGFloat) {
+        widths[keyPath: key] = value
+        store.currentWidths = widths
     }
     private func columnWidthBinding(_ c: FileColumn) -> Binding<CGFloat> {
         switch c {
-        case .type: return $typeWidth
-        case .dateModified: return $modifiedWidth
-        case .dateCreated: return $createdWidth
-        case .size: return $sizeWidth
+        case .type: return remembered(\.type)
+        case .dateModified: return remembered(\.dateModified)
+        case .dateCreated: return remembered(\.dateCreated)
+        case .size: return remembered(\.size)
         }
     }
     private var visibleColumns: [FileColumn] { columns.filter { isVisible($0) } }
@@ -999,7 +1073,9 @@ struct DetailView: View {
     }
 
     var sortedFiles: [LocalFile] {
-        files.sorted { (f1, f2) -> Bool in
+        let sort = store.currentSort
+        let sortField = sort.field, sortAscending = sort.ascending
+        return files.sorted { (f1, f2) -> Bool in
             // Keep folders above files only when "文件夹始终置顶" is on (Finder-like).
             // Off → a single pure sort key (e.g. strict created-date order).
             if foldersOnTop && f1.isDirectory != f2.isDirectory {
@@ -1128,6 +1204,7 @@ struct DetailView: View {
         .background(Theme.content)
         .onChange(of: store.selectedFolderID) { _ in
             currentURL = store.selectedFolder?.url
+            widths = store.currentWidths
             refreshFiles()
         }
         .onChange(of: selectedFileIDs) { _ in
@@ -1139,6 +1216,7 @@ struct DetailView: View {
         .background(PreviewKeyCatcher(onKey: handlePreviewKey))
         .onAppear {
             columns = decodeColumnOrder(columnOrderRaw)
+            widths = store.currentWidths
             if currentURL == nil {
                 currentURL = store.selectedFolder?.url
             }
@@ -1176,7 +1254,7 @@ struct DetailView: View {
                 .buttonStyle(.plain)
                 .frame(width: nameW, alignment: .leading)
             // Dragging this resizes the name column (and triggers horizontal scroll for long names).
-            ResizableHeaderDivider(width: Binding(get: { nameW }, set: { nameWidth = $0 }), minWidth: 120)
+            ResizableHeaderDivider(width: Binding(get: { nameW }, set: { setWidth(\.name, $0) }), minWidth: 120)
 
             // Optional columns: rendered in the user's order; drag a header onto
             // another to reorder (the name column always stays first, like Finder).
@@ -1248,7 +1326,7 @@ struct DetailView: View {
             let basePad: CGFloat = 48
             // Name column fills the viewport when there's room; grows past it (→ horizontal
             // scroll) when the user widens it or the window is too narrow for all columns.
-            let nameW = max(nameWidth, geo.size.width - basePad - otherColumnsWidth)
+            let nameW = max(widths.name, geo.size.width - basePad - otherColumnsWidth)
             let totalW = basePad + nameW + otherColumnsWidth
             ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical], showsIndicators: true) {
@@ -1267,10 +1345,10 @@ struct DetailView: View {
                                     isSelected: selectedFileIDs.contains(file.id),
                                     columns: visibleColumns,
                                     nameWidth: nameW,
-                                    typeWidth: typeWidth,
-                                    modifiedWidth: modifiedWidth,
-                                    createdWidth: createdWidth,
-                                    sizeWidth: sizeWidth,
+                                    typeWidth: widths.type,
+                                    modifiedWidth: widths.dateModified,
+                                    createdWidth: widths.dateCreated,
+                                    sizeWidth: widths.size,
                                     onClick: { shift, cmd in selectFile(file, shift: shift, command: cmd) },
                                     onDoubleClick: { handleFileDoubleTap(file: file) },
                                     dragURLs: { dragURLs(for: file) },

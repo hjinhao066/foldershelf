@@ -74,6 +74,43 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     d.set(UUID().uuidString, forKey: AppStore.selectedWorkspaceKey)
     st = AppStore(defaults: d)
     check(st.selectedWorkspaceID == study.id, "stale workspace id -> falls back to 学习")
+    // Per-folder sort (st is in 学习 with Downloads + 简历通稿)
+    d.set("dateCreated", forKey: "FolderShelfSortField")
+    d.set(false, forKey: "FolderShelfSortAscending")
+    let newest = FolderSort(field: .dateCreated, ascending: false)
+    let byName = FolderSort(field: .name, ascending: true)
+    st.selectedFolderID = cv.id
+    check(st.currentSort == newest, "never-sorted folder uses the old global sort")
+    st.currentSort = byName
+    st.selectedFolderID = dl.id
+    check(st.currentSort == newest, "sorting one folder leaves the others alone")
+    st.currentSort.field = .size
+    st.selectedFolderID = cv.id
+    check(st.currentSort == byName, "switching back restores that folder's sort")
+    check(d.string(forKey: "FolderShelfSortField") == "dateCreated", "old global sort is never overwritten")
+    st = AppStore(defaults: d)
+    st.selectedFolderID = cv.id
+    check(st.currentSort == byName, "relaunch keeps folder sort")
+    st.selectedFolderID = dl.id
+    check(st.currentSort == FolderSort(field: .size, ascending: false), "relaunch keeps the other folder's sort")
+    st.removeFolder(dl)
+    st.addFolder(path: "/tmp/dl", displayName: "Downloads")
+    check(st.currentSort.field == .size, "remove + re-add keeps folder sort")
+    // Per-folder column widths
+    let dl2 = st.selectedFolderID
+    check(st.currentWidths == ColumnWidths(), "never-resized folder uses default widths")
+    st.selectedFolderID = cv.id
+    st.currentWidths = ColumnWidths(name: 600, type: 55)
+    st.selectedFolderID = dl2
+    check(st.currentWidths == ColumnWidths(), "resizing one folder leaves the others alone")
+    st = AppStore(defaults: d)
+    st.selectedFolderID = cv.id
+    check(st.currentWidths == ColumnWidths(name: 600, type: 55), "relaunch keeps folder widths")
+    check(st.currentSort == byName, "widths and sort don't overwrite each other")
+    st.selectedFolderID = nil
+    st.currentSort = byName
+    check(st.currentSort == newest && st.folderSorts.count == 2, "no folder selected -> default, nothing stored")
+
     // PanelSize
     check(PanelSize.load(d) == PanelSize.defaultSize, "no saved size -> default \(PanelSize.defaultSize)")
     PanelSize.save(NSSize(width: 1200.4, height: 610.6), d)
