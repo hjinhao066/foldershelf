@@ -890,10 +890,10 @@ struct MainView: View {
 
                 DetailView(store: store)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.content)
+                        .shadow(color: .black.opacity(0.12), radius: 5, y: 1))
                     .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(Theme.hairline, lineWidth: 1))
-                    .shadow(color: .black.opacity(0.12), radius: 5, y: 1)
+                        .strokeBorder(Theme.hairline, lineWidth: 1).allowsHitTesting(false))
                     .padding(.trailing, 8)
                     .padding(.bottom, 8)
             }
@@ -901,8 +901,9 @@ struct MainView: View {
         .overlay {
             if let p = prompt { NamePromptView(prompt: p) { prompt = nil }.id(p.id) }
         }
-        .background(Theme.glassTint)
-        .clipShape(PanelShape.outline)
+        // Rounded fills, never .clipShape: a clip around the panel hides drop targets that are
+        // not inside a scroll view from real drags (the shelf stopped accepting files).
+        .background(PanelShape.outline.fill(Theme.glassTint))
         .overlay(PanelShape.outline.strokeBorder(Theme.hairline, lineWidth: 1).allowsHitTesting(false))
         .onHover { isHovering in
             // Hide automatically when the mouse exits the window, unless pinned
@@ -1354,7 +1355,6 @@ struct DetailView: View {
                              open: open)
             }
         }
-        .background(Theme.content)
         .background(GeometryReader { geo in
             Color.clear
                 .onAppear { detailWidth = geo.size.width }
