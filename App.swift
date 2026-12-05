@@ -1123,6 +1123,8 @@ struct DetailView: View {
     @State private var files: [LocalFile] = []
     @State private var currentURL: URL? = nil
     @State private var searchText = ""
+    // What the field held before the last edit: a jump of 2+ characters is a paste.
+    @State private var lastSearchText = ""
     // Search every mounted folder instead of just the open one.
     @AppStorage("FolderTopSearchAll") private var searchAll = false
     @StateObject private var search = GlobalSearch()
@@ -1265,6 +1267,7 @@ struct DetailView: View {
     }
 
     private var emptyText: String {
+        if PathJump.looksLikePath(searchText) { return "找不到这个路径（按回车重试）" }
         if searchingAll && search.isSearching { return "搜索中…" }
         return searchText.isEmpty && tagFilter == nil ? "当前文件夹为空，或无法访问" : "没有找到匹配的文件"
     }
@@ -1308,6 +1311,7 @@ struct DetailView: View {
                 if store.selectedFolder != nil {
                     ViewModeSwitch(mode: $viewMode)
                     SearchField(text: $searchText, everywhere: $searchAll, focused: $searchFocused)
+                        .onSubmit { jumpToPath(searchText) }
                         .frame(minWidth: 128, idealWidth: 170, maxWidth: 170)
                 }
             }
@@ -1369,7 +1373,14 @@ struct DetailView: View {
                     .id(p.id)
             }
         }
-        .onChange(of: searchText) { _ in runGlobalSearch() }
+        .onChange(of: searchText) { text in
+            let pasted = text.count - lastSearchText.count > 1
+            lastSearchText = text
+            // A pasted full path opens its place right away; a typed one waits for Return,
+            // so "/Users" on the way to a deeper path does not jump early.
+            if pasted && jumpToPath(text) { return }
+            runGlobalSearch()
+        }
         .onChange(of: searchAll) { _ in runGlobalSearch() }
         .onChange(of: ops.notice) { n in
             // Every file operation and undo ends in a notice.
@@ -1469,7 +1480,19 @@ struct DetailView: View {
     }
 
     private func runGlobalSearch() {
-        search.search(searchAll ? searchText : "", roots: store.allMounts.map { $0.path })
+        // A path is not a name to look for.
+        let query = PathJump.looksLikePath(searchText) ? "" : searchText
+        search.search(searchAll ? query : "", roots: store.allMounts.map { $0.path })
+    }
+
+    /// Search field holding a path to something that exists: open its folder and select it
+    /// (a folder path opens the folder itself). Returns whether it jumped.
+    @discardableResult
+    private func jumpToPath(_ text: String) -> Bool {
+        guard let (url, isDir) = PathJump.resolve(text) else { return false }
+        if isDir { reveal(url) } else { reveal(url.deletingLastPathComponent(), select: url) }
+        searchFocused = false
+        return true
     }
 
     @ViewBuilder

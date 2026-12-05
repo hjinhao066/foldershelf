@@ -607,3 +607,56 @@ func loadFileURLs(_ providers: [NSItemProvider], _ done: @escaping ([URL]) -> Vo
     }
     group.notify(queue: .main) { done(urls.compactMap { $0 }.filter { $0.isFileURL }) }
 }
+
+// MARK: - Path jump
+
+/// Turns what was pasted into the search field into an existing file or folder.
+/// Accepts /abs/path, ~/path, file:// URLs, surrounding quotes and shell-escaped spaces.
+enum PathJump {
+    static func looksLikePath(_ text: String) -> Bool {
+        let t = clean(text)
+        return t.hasPrefix("/") || t.hasPrefix("~/") || t == "~" || t.hasPrefix("file://")
+    }
+
+    static func resolve(_ text: String) -> (url: URL, isDirectory: Bool)? {
+        guard looksLikePath(text) else { return nil }
+        var t = clean(text)
+        if t.hasPrefix("file://"), let u = URL(string: t), u.isFileURL {
+            t = u.path
+        } else {
+            t = (t as NSString).expandingTildeInPath
+        }
+        let candidates = [t, unescapeShell(t)]
+        for path in candidates {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                return (url, isDir.boolValue)
+            }
+        }
+        return nil
+    }
+
+    private static func clean(_ text: String) -> String {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (open, close) in [("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"), ("`", "`")] {
+            if t.count >= 2, t.hasPrefix(open), t.hasSuffix(close) {
+                t = String(t.dropFirst().dropLast())
+                break
+            }
+        }
+        while t.count > 1, t.hasSuffix("/") { t.removeLast() }
+        return t
+    }
+
+    /// "/a/My\ File" → "/a/My File" (what a terminal drag produces).
+    private static func unescapeShell(_ s: String) -> String {
+        var out = "", escaping = false
+        for c in s {
+            if escaping { out.append(c); escaping = false }
+            else if c == "\\" { escaping = true }
+            else { out.append(c) }
+        }
+        return out
+    }
+}

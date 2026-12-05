@@ -322,6 +322,20 @@ func testMain(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<C
     for _ in 0..<5 { pw.present(); spin(0.02); pw.orderOut(nil); spin(0.02) }
     spin(0.5); check(!pw.isVisible, "rapid toggling ends hidden")
 
+    // Path jump (paste a full path into the search field)
+    let pjDir = box.appendingPathComponent("Path Jump", isDirectory: true)
+    try? fm.createDirectory(at: pjDir, withIntermediateDirectories: true)
+    let pjFile = pjDir.appendingPathComponent("早上 回编号.md")
+    fm.createFile(atPath: pjFile.path, contents: Data("x".utf8))
+    check(PathJump.resolve(pjFile.path)?.isDirectory == false, "plain path finds the file")
+    check(PathJump.resolve("  \"\(pjFile.path)\"\n")?.url.path == pjFile.standardizedFileURL.path, "quotes and whitespace are stripped")
+    check(PathJump.resolve(pjFile.absoluteString) != nil, "file:// URL resolves")
+    check(PathJump.resolve(pjFile.path.replacingOccurrences(of: " ", with: "\\ ")) != nil, "shell-escaped spaces resolve")
+    check(PathJump.resolve(pjDir.path + "/")?.isDirectory == true, "folder path with trailing slash is a folder")
+    check(PathJump.resolve("~")?.isDirectory == true, "tilde expands")
+    check(PathJump.resolve(pjDir.path + "/nope.md") == nil, "missing path does not resolve")
+    check(PathJump.resolve("report") == nil && !PathJump.looksLikePath("report"), "a plain name is not a path")
+
     try? fm.trashItem(at: box, resultingItemURL: nil)
     d.removePersistentDomain(forName: suite)
 
